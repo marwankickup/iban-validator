@@ -13,119 +13,149 @@ if (!inputName) inputName = files[0];
 const outputName = inputName.endsWith('.in') ? inputName.slice(0, -3) + '.out' : inputName + '.out';
 
 const buf = readFileSync(join(inputDir, inputName));
-const n = buf.length;
-const out = [];
 
-let pos = 0;
-let letter0 = false;
-let letter1 = false;
-let v0 = 0;
-let v1 = 0;
-let d2 = 0;
-let d3 = 0;
-let c0 = 88;
-let c1 = 88;
-let bad = false;
-let acc = 0;
-
-function finishLine() {
-  if (pos < 2 || !letter0 || !letter1) {
-    out.push('XX INVALID');
-    return;
-  }
-  const cc = String.fromCharCode(c0, c1);
-  if (bad || pos < 15 || pos > 34) {
-    out.push(cc + ' INVALID');
-    return;
-  }
-  const head = ((v0 * 100 + v1) * 10 + d2) * 10 + d3;
-  const total = (acc * 27 + head) % 97;
-  out.push(cc + (total === 1 ? ' VALID' : ' INVALID'));
+// Per-byte tables: mul is 10 for a digit, 100 for a letter, 0 for anything
+// else; add is the digit value or the letter value 10..35; up is the
+// upper-case byte (a-z folded to A-Z, everything else unchanged).
+const mul = new Uint8Array(256);
+const add = new Uint8Array(256);
+const up = new Uint8Array(256);
+for (let b = 0; b < 256; b++) up[b] = b;
+for (let d = 0; d < 10; d++) { mul[48 + d] = 10; add[48 + d] = d; }
+for (let k = 0; k < 26; k++) {
+  mul[65 + k] = 100; add[65 + k] = k + 10;
+  mul[97 + k] = 100; add[97 + k] = k + 10; up[97 + k] = 65 + k;
 }
 
-function resetLine() {
-  pos = 0;
-  letter0 = false;
-  letter1 = false;
-  v0 = 0;
-  v1 = 0;
-  d2 = 0;
-  d3 = 0;
-  c0 = 88;
-  c1 = 88;
-  bad = false;
-  acc = 0;
-}
-
-let sawAny = false;
-let lastWasLF = true;
-for (let i = 0; i < n; i++) {
-  const b = buf[i];
-  if (b === 10) {
-    finishLine();
-    resetLine();
-    sawAny = true;
-    lastWasLF = true;
-    continue;
-  }
-  lastWasLF = false;
-  sawAny = true;
-  if (b === 32) continue;
-
-  let isDigit = false;
-  let isLetter = false;
-  let digitVal = 0;
-  let letterVal = 0;
-  let upper = b;
-  if (b >= 48 && b <= 57) {
-    isDigit = true;
-    digitVal = b - 48;
-  } else if (b >= 65 && b <= 90) {
-    isLetter = true;
-    letterVal = b - 55;
-    upper = b;
-  } else if (b >= 97 && b <= 122) {
-    isLetter = true;
-    letterVal = b - 87;
-    upper = b - 32;
-  }
-
-  if (pos === 0) {
-    if (isLetter) {
-      letter0 = true;
-      v0 = letterVal;
-      c0 = upper;
-    } else {
-      bad = true;
+function solve() {
+  const B = buf;
+  const len = B.length;
+  const M = mul;
+  const A = add;
+  const U = up;
+  let cap = len * 2 + 1024;
+  if (cap < 4096) cap = 4096;
+  let out = Buffer.allocUnsafe(cap);
+  let o = 0;
+  let i = 0;
+  while (i < len) {
+    if (o + 11 > cap) {
+      const ncap = cap * 2 + 1024;
+      const nout = Buffer.allocUnsafe(ncap);
+      out.copy(nout, 0, 0, o);
+      out = nout;
+      cap = ncap;
     }
-  } else if (pos === 1) {
-    if (isLetter) {
-      letter1 = true;
-      v1 = letterVal;
-      c1 = upper;
-    } else {
-      bad = true;
+    while (i < len && B[i] === 32) i++;
+    if (i >= len) {
+      // A final line of spaces with no line feed still gets its answer.
+      out[o++] = 88; out[o++] = 88; out[o++] = 32;
+      out[o++] = 73; out[o++] = 78; out[o++] = 86; out[o++] = 65;
+      out[o++] = 76; out[o++] = 73; out[o++] = 68; out[o++] = 10;
+      break;
     }
-  } else if (pos === 2) {
-    if (isDigit) d2 = digitVal;
-    else bad = true;
-  } else if (pos === 3) {
-    if (isDigit) d3 = digitVal;
-    else bad = true;
-  } else {
-    if (isDigit) {
-      acc = (acc * 10 + digitVal) % 97;
-    } else if (isLetter) {
-      acc = (acc * 100 + letterVal) % 97;
+    if (B[i] === 10) {
+      out[o++] = 88; out[o++] = 88; out[o++] = 32;
+      out[o++] = 73; out[o++] = 78; out[o++] = 86; out[o++] = 65;
+      out[o++] = 76; out[o++] = 73; out[o++] = 68; out[o++] = 10;
+      i++;
+      continue;
+    }
+    const b0 = B[i];
+    if (M[b0] !== 100) {
+      out[o++] = 88; out[o++] = 88; out[o++] = 32;
+      out[o++] = 73; out[o++] = 78; out[o++] = 86; out[o++] = 65;
+      out[o++] = 76; out[o++] = 73; out[o++] = 68; out[o++] = 10;
+      while (i < len && B[i] !== 10) i++;
+      i++;
+      continue;
+    }
+    const v0 = A[b0];
+    const c0 = U[b0];
+    i++;
+    while (i < len && B[i] === 32) i++;
+    if (i >= len || B[i] === 10 || M[B[i]] !== 100) {
+      out[o++] = 88; out[o++] = 88; out[o++] = 32;
+      out[o++] = 73; out[o++] = 78; out[o++] = 86; out[o++] = 65;
+      out[o++] = 76; out[o++] = 73; out[o++] = 68; out[o++] = 10;
+      while (i < len && B[i] !== 10) i++;
+      i++;
+      continue;
+    }
+    const v1 = A[B[i]];
+    const c1 = U[B[i]];
+    i++;
+    let valid = false;
+    let ate = false;
+    while (i < len && B[i] === 32) i++;
+    if (i < len && M[B[i]] === 10) {
+      const d2 = A[B[i]];
+      i++;
+      while (i < len && B[i] === 32) i++;
+      if (i < len && M[B[i]] === 10) {
+        const d3 = A[B[i]];
+        i++;
+        let pos = 4;
+        let acc = 0;
+        let ok = true;
+        while (i < len) {
+          const b = B[i++];
+          if (b === 10) { ate = true; break; }
+          if (b === 32) continue;
+          if (pos === 34) { ok = false; break; }
+          const m = M[b];
+          if (m === 0) { ok = false; break; }
+          if (pos < 32 && i + 1 < len) {
+            const b2 = B[i];
+            const b3 = B[i + 1];
+            const m2 = M[b2];
+            const m3 = M[b3];
+            if (m2 !== 0 && m3 !== 0) {
+              i += 2;
+              if (acc >= 2000) acc %= 97;
+              acc = acc * (m * m2 * m3) + (A[b] * m2 + A[b2]) * m3 + A[b3];
+              pos += 3;
+              continue;
+            }
+          }
+          if (pos < 33 && i < len) {
+            const b2 = B[i];
+            const m2 = M[b2];
+            if (m2 !== 0) {
+              i++;
+              if (acc >= 200000) acc %= 97;
+              acc = acc * (m * m2) + A[b] * m2 + A[b2];
+              pos += 2;
+              continue;
+            }
+          }
+          if (acc >= 20000000) acc %= 97;
+          acc = acc * m + A[b];
+          pos++;
+        }
+        if (ok && pos >= 15) {
+          acc %= 97;
+          const head = ((v0 * 100 + v1) * 10 + d2) * 10 + d3;
+          if ((acc * 27 + head) % 97 === 1) valid = true;
+        }
+      }
+    }
+    if (valid) {
+      out[o++] = c0; out[o++] = c1; out[o++] = 32;
+      out[o++] = 86; out[o++] = 65; out[o++] = 76; out[o++] = 73;
+      out[o++] = 68; out[o++] = 10;
     } else {
-      bad = true;
+      out[o++] = c0; out[o++] = c1; out[o++] = 32;
+      out[o++] = 73; out[o++] = 78; out[o++] = 86; out[o++] = 65;
+      out[o++] = 76; out[o++] = 73; out[o++] = 68; out[o++] = 10;
+    }
+    if (!ate) {
+      while (i < len && B[i] !== 10) i++;
+      i++;
     }
   }
-  pos++;
-}
-if (sawAny && !lastWasLF) {
-  finishLine();
+  return out.subarray(0, o);
 }
 
 mkdirSync(outputDir, { recursive: true });
-writeFileSync(join(outputDir, outputName), out.length ? out.join('\n') + '\n' : '');
+writeFileSync(join(outputDir, outputName), solve());
