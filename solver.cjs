@@ -2,12 +2,13 @@
 // Fastest Bulk IBAN Checksum Validator (make.fun, Node 22).
 // One pass over the input bytes. Spaces are skipped and a-z is folded to
 // A-Z on the fly. The first four characters (CC + check digits) are peeled
-// off: the BBAN remainder is accumulated with division-free mod-97
-// transition tables (one lookup per digit pair or letter), then combined
-// with the peeled head via 10^6 mod 97 = 27. Lines whose answer is decided
-// early (bad leading letters, bad pattern, length > 34) skip to the next
-// LF with Buffer.indexOf (native memchr). Output is written into an
-// upper-bound preallocated buffer and flushed with a single write.
+// off (with a no-space fast path): the BBAN remainder is accumulated with
+// division-free mod-97 transition tables (one lookup per digit pair,
+// letter pair or single character), then combined with the peeled head
+// via 10^6 mod 97 = 27 and a Barrett reduction. Lines whose answer is
+// decided early (bad leading letters, bad pattern, length > 34) skip to
+// the next LF with Buffer.indexOf (native memchr). Answers are written
+// into a geometrically growing buffer and flushed with a single write.
 
 const fs = process.getBuiltinModule('fs');
 
@@ -28,9 +29,14 @@ for (let r = 0; r < 97; r++) {
   for (let d = 0; d < 10; d++) T1[o1 + d] = (r * 10 + d) % 97;
 }
 
-function run(buf, out) {
+function run(buf) {
   const b = new Uint8Array(buf.buffer, buf.byteOffset, buf.length);
   const n = buf.length;
+  // Output grows geometrically from a realistic bound (answers average
+  // well under half the input bytes); the growth check keeps every
+  // input inside the rules correct, empty-line floods included.
+  let cap = n * 2 + 1024;
+  let out = Buffer.allocUnsafe(cap);
   const t2 = T2;
   const t1 = T1;
   let i = 0;
@@ -40,63 +46,81 @@ function run(buf, out) {
     let c1 = 88;
     let valid = 0;
     line: {
-      // First non-space byte of the line.
-      let c = b[i];
-      while (c === 32) {
-        i++;
-        if (i >= n) break;
-        c = b[i];
-      }
-      if (i >= n) break line; // trailing spaces: XX INVALID
-      if (c === 10) { i++; break line; }
-      const li0 = (c | 32) - 97;
-      if (li0 >>> 0 >= 26) {
-        const k = buf.indexOf(10, i);
-        i = k < 0 ? n : k + 1;
-        break line;
-      }
-      c0 = 65 + li0;
-      i++;
-      // Second non-space byte.
-      while (i < n && b[i] === 32) i++;
-      if (i >= n) { c0 = 88; break line; }
-      c = b[i];
-      if (c === 10) { c0 = 88; i++; break line; }
-      const li1 = (c | 32) - 97;
-      if (li1 >>> 0 >= 26) {
-        c0 = 88;
-        const k = buf.indexOf(10, i);
-        i = k < 0 ? n : k + 1;
-        break line;
-      }
-      c1 = 65 + li1;
-      i++;
-      // Check digit 1.
-      while (i < n && b[i] === 32) i++;
-      if (i >= n) break line;
-      c = b[i];
-      if (c === 10) { i++; break line; }
-      const d2 = c - 48;
-      if (d2 >>> 0 > 9) {
-        const k = buf.indexOf(10, i);
-        i = k < 0 ? n : k + 1;
-        break line;
-      }
-      i++;
-      // Check digit 2.
-      while (i < n && b[i] === 32) i++;
-      if (i >= n) break line;
-      c = b[i];
-      if (c === 10) { i++; break line; }
-      const d3 = c - 48;
-      if (d3 >>> 0 > 9) {
-        const k = buf.indexOf(10, i);
-        i = k < 0 ? n : k + 1;
-        break line;
-      }
-      i++;
       // Peeled head: ((c0v*100 + c1v) * 100 + checkdigits) % 97.
-      const head = t2[t2[(10 + li0) * 100 + 10 + li1] * 100 + d2 * 10 + d3];
+      let head = 0;
+      let c = 0;
+      prefix: {
+        // Fast path: CCdd with no spaces (the common layout).
+        if (i + 3 < n) {
+          const l0 = (b[i] | 32) - 97;
+          const l1 = (b[i + 1] | 32) - 97;
+          const dd2 = b[i + 2] - 48;
+          const dd3 = b[i + 3] - 48;
+          if (l0 >>> 0 < 26 && l1 >>> 0 < 26 && dd2 >>> 0 <= 9 && dd3 >>> 0 <= 9) {
+            c0 = 65 + l0;
+            c1 = 65 + l1;
+            head = t2[t2[(10 + l0) * 100 + 10 + l1] * 100 + dd2 * 10 + dd3];
+            i += 4;
+            break prefix;
+          }
+        }
+        // Slow path: spaces anywhere, or a short or broken prefix.
+        c = b[i];
+        while (c === 32) {
+          i++;
+          if (i >= n) break;
+          c = b[i];
+        }
+        if (i >= n) break line; // trailing spaces: XX INVALID
+        if (c === 10) { i++; break line; }
+        const li0 = (c | 32) - 97;
+        if (li0 >>> 0 >= 26) {
+          const k = buf.indexOf(10, i);
+          i = k < 0 ? n : k + 1;
+          break line;
+        }
+        c0 = 65 + li0;
+        i++;
+        // Second non-space byte.
+        while (i < n && b[i] === 32) i++;
+        if (i >= n) { c0 = 88; break line; }
+        c = b[i];
+        if (c === 10) { c0 = 88; i++; break line; }
+        const li1 = (c | 32) - 97;
+        if (li1 >>> 0 >= 26) {
+          c0 = 88;
+          const k = buf.indexOf(10, i);
+          i = k < 0 ? n : k + 1;
+          break line;
+        }
+        c1 = 65 + li1;
+        i++;
+        // Check digit 1.
+        while (i < n && b[i] === 32) i++;
+        if (i >= n) break line;
+        c = b[i];
+        if (c === 10) { i++; break line; }
+        const d2 = c - 48;
+        if (d2 >>> 0 > 9) {
+          const k = buf.indexOf(10, i);
+          i = k < 0 ? n : k + 1;
+          break line;
+        }
+        i++;
+        // Check digit 2.
+        while (i < n && b[i] === 32) i++;
+        if (i >= n) break line;
+        c = b[i];
+        if (c === 10) { i++; break line; }
+        const d3 = c - 48;
+        if (d3 >>> 0 > 9) {
+          const k = buf.indexOf(10, i);
+          i = k < 0 ? n : k + 1;
+          break line;
+        }
+        i++;
+        head = t2[t2[(10 + li0) * 100 + 10 + li1] * 100 + d2 * 10 + d3];
+      }
       // BBAN: positions 4.. of the compacted line.
       let count = 4;
       let r = 0;
@@ -135,6 +159,22 @@ function run(buf, out) {
         }
         const li = (c | 32) - 97;
         if (li >>> 0 < 26) {
+          const j = i + 1;
+          if (j < n) {
+            const liNext = (b[j] | 32) - 97;
+            if (liNext >>> 0 < 26) {
+              r = t2[t2[r * 100 + 10 + li] * 100 + 10 + liNext];
+              count += 2;
+              i = j + 1;
+              if (count > 34) {
+                ok = 0;
+                const k = buf.indexOf(10, i);
+                i = k < 0 ? n : k + 1;
+                break;
+              }
+              continue;
+            }
+          }
           r = t2[r * 100 + 10 + li];
           count++;
           i++;
@@ -151,9 +191,22 @@ function run(buf, out) {
         i = k < 0 ? n : k + 1;
         break;
       }
-      if (ok && count >= 15 && (r * 27 + head) % 97 === 1) valid = 1;
+      if (ok && count >= 15) {
+        // (r*27 + head) % 97 by Barrett reduction (total < 2689):
+        // q = (total * 1351) >> 17 is the true quotient or one less.
+        const total = r * 27 + head;
+        let rem = total - ((total * 1351) >> 17) * 97;
+        if (rem >= 97) rem -= 97;
+        if (rem === 1) valid = 1;
+      }
     }
     // Emit "CC VALID\n" (9 bytes) or "CC INVALID\n" (11 bytes).
+    if (o + 11 > cap) {
+      const nb = Buffer.allocUnsafe(cap * 2);
+      out.copy(nb, 0, 0, o);
+      out = nb;
+      cap *= 2;
+    }
     out[o] = c0;
     out[o + 1] = c1;
     out[o + 2] = 32;
@@ -177,7 +230,7 @@ function run(buf, out) {
       o += 11;
     }
   }
-  return o;
+  return out.subarray(0, o);
 }
 
 const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
@@ -196,13 +249,9 @@ try {
 if (name === null) {
   // No mounted input (local sample check): read stdin, write stdout.
   const buf = fs.readFileSync(0);
-  const out = Buffer.allocUnsafe(buf.length * 11 + 11);
-  const o = run(buf, out);
-  fs.writeFileSync(1, out.subarray(0, o));
+  fs.writeFileSync(1, run(buf));
 } else {
   const buf = fs.readFileSync(inDir + '/' + name);
-  const out = Buffer.allocUnsafe(buf.length * 11 + 11);
-  const o = run(buf, out);
   const outName = name.endsWith('.in') ? name.slice(0, -3) + '.out' : name + '.out';
-  fs.writeFileSync(outDir + '/' + outName, out.subarray(0, o));
+  fs.writeFileSync(outDir + '/' + outName, run(buf));
 }
